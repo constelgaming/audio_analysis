@@ -1,0 +1,44 @@
+# Python environment and bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Your audio (placeholder READMEs are kept)
+Audios/*
+!Audios/README.txt
+input_audio/*
+!input_audio/README.txt
+
+# Downloaded models and tools (setup.ps1 fetches them)
+models/*
+!models/README.txt
+tools/*
+!tools/README.txt
+
+# Caches, temp/buffer folders (temp/ also holds the optional hf-token.txt)
+cache/
+temp/
+
+# Run state, results and logs
+checkpoints/
+database/
+outputs/
+speaker_bank/
+logs/
+mappings/*.json
+
+# Secrets
+.env
+*.token
+hf-token.txt
+
+# Stray OS / tool folders
+Microsoft/
+Thumbs.db
+desktop.ini
+
+# Local agent instructions
+AGENTS.md
+CLAUDE.md
+.claude/

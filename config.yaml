@@ -1,0 +1,50 @@
+# Inputs (original audio is only ever read). Every supported file directly inside
+# input_dirs is used, plus single files listed in input_files (paths inside this folder).
+# The GUI's Sources tab edits input_files for you.
+input_dirs: [Audios, input_audio]
+input_files: []
+audio_extensions: [.m4a, .m4b, .mp4, .mov, .mkv, .webm, .wav, .mp3, .flac, .ogg, .opus, .aac, .wma]
+
+# Spoken language for Whisper: a code such as en, ja, ko, zh, de, fr, es, or auto
+# (detect per chunk). Fixed once a project has processed audio.
+language: en
+
+# Chunking: 15-30 minute cores, decoded with this much context on each side.
+chunk_minutes: 15
+overlap_seconds: 12
+
+# GPU batch sizes (halved automatically after a CUDA out-of-memory error).
+whisper_batch: 16
+diarization_batch: 32
+embedding_device: cuda
+embedding_batch: 8
+# pyannote sliding-window step (fraction of its 10 s window). 0.1 = pyannote default,
+# 0.15 = 1.5x faster, measured <2% different. Changing it later needs a separate project.
+diarization_step: 0.15
+# TF32 math for pyannote on the GPU (faster; tiny numeric differences vs. bit-exact mode).
+allow_tf32: true
+# CPU threads for YAMNet, which runs ahead of the GPU on the next chunk.
+cue_threads: 4
+
+# Pass-two speaker matching (cosine similarity of ECAPA centroids, average linkage).
+# These can be changed and re-applied with .\run.ps1 -ExportOnly (finalized IDs never move).
+match_threshold: 0.70
+review_threshold: 0.55
+match_margin: 0.05
+weak_match_bonus: 0.05
+min_clips: 2
+samples_per_local: 12
+bank_size: 16
+
+# Audio cues: YAMNet score threshold and gap (s) bridged when merging one event.
+cue_threshold: 0.35
+cue_merge_gap: 0.5
+
+# Whisper hallucination filter applied at export time.
+asr_no_speech: 0.6
+asr_min_logprob: -1.0
+asr_max_compression: 2.4
+
+# Benchmark: excerpt length (s) taken from this many different files.
+benchmark_seconds: 300
+benchmark_files: 3
