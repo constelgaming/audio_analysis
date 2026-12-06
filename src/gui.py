@@ -7,170 +7,28 @@ Launch with Launch-GUI.bat. Everything stays inside the project folder:
   transcripts with resolved names, and config.yaml.
 """
 
-import json
-import os
+import atexit
 import re
-import sqlite3
 import subprocess
-import sys
-import threading
 import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 
-ROOT = Path(__file__).resolve().parent.parent
-os.chdir(ROOT)
-sys.path.insert(0, str(ROOT / "src"))
-
-from common import atomic, local, read_json  # noqa: E402
-from labels import resolve  # noqa: E402
-from status import STAGES, PASS2, clear_stop, read_status, request_stop  # noqa: E402
-
-PYTHON = str(local(".venv/Scripts/python.exe"))
-from common import NO_WINDOW  # noqa: E402
-
-BG, PANEL, PANEL2, LINE = "#121418", "#1a1d23", "#21252c", "#2c313a"
-FG, MUTED, ACCENT = "#d8dbe2", "#878e9b", "#5aa2ff"
-GREEN, AMBER, RED, BLUE = "#3fb950", "#d29922", "#f85149", "#58a6ff"
-STATE_COLOR = {
-    "done": GREEN, "finished": GREEN, "running": BLUE, "starting": BLUE, "partial": AMBER,
-    "pending": MUTED, "failed": RED, "stopped": AMBER, "interrupted": AMBER, "idle": MUTED,
-}
-STAGE_TEXT = {
-    "decode": "Decode chunk (FFmpeg, CPU)",
-    "cue": "Audio cues (YAMNet, CPU)",
-    "diar": "Speaker diarization (pyannote, GPU)",
-    "asr": "Transcription (Whisper, GPU)",
-    "embedding": "Voice embeddings (ECAPA)",
-}
-PASS2_TEXT = {
-    "collect": "Collect local speakers + embeddings",
-    "match": "Global speaker matching",
-    "bank": "Speaker bank (samples, centroids, metadata)",
-    "labels": "Update speaker_names.json",
-    "review": "Review report (duplicates, uncertain)",
-    "export": "Write combined transcripts + cues",
-}
+# gui_common first: it moves the working directory to the project root.
+from gui_common import (
+    ACCENT, BG, FG, LINE, MUTED, PANEL, PANEL2, PASS2_TEXT, PYTHON, RED, ROOT, STAGE_TEXT, STATE_COLOR,
+    Metrics, clock, environment, fmt_seconds, live, load_json, rollup, stage_detail,
+)
+from common import NO_WINDOW, local  # noqa: I001
+from status import PASS2, STAGES, clear_stop, read_status, request_stop
+from gui_sources import SourcesTab
+from gui_speakers import SpeakersTab
+from gui_transcripts import TranscriptsTab
 
 
-def environment():
-    """Same isolation as local.ps1: caches, temp and tools stay inside the project."""
-    env = dict(os.environ)
-    for key, value in {
-        "TEMP": "temp", "TMP": "temp", "TMPDIR": "temp", "PIP_CACHE_DIR": "cache/pip",
-        "HF_HOME": "cache/hf", "TORCH_HOME": "cache/torch", "XDG_CACHE_HOME": "cache",
-        "MPLCONFIGDIR": "cache/mpl", "NUMBA_CACHE_DIR": "cache/numba", "KERAS_HOME": "cache/keras",
-        "HOME": "cache/home", "USERPROFILE": "cache/home", "APPDATA": "cache/appdata",
-        "LOCALAPPDATA": "cache/local", "CUDA_CACHE_PATH": "cache/cuda", "TORCHINDUCTOR_CACHE_DIR": "cache/inductor",
-    }.items():
-        path = local(value)
-        path.mkdir(parents=True, exist_ok=True)
-        env[key] = str(path)
-    env.update(
-        PIP_CONFIG_FILE="NUL", PYTHONNOUSERSITE="1", PYTHONPATH="", PYANNOTE_METRICS_ENABLED="0",
-        HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_XET="1", HF_HUB_OFFLINE="1", PYTHONUNBUFFERED="1",
-        PYTHONIOENCODING="utf-8",
-    )
-    env["PATH"] = os.pathsep.join(
-        [str(local("tools/bin")), str(local(".venv/Lib/site-packages/torch/lib")), env.get("PATH", "")]
-    )
-    return env
-
-
-def fmt_seconds(s):
-    if s is None:
-        return ""
-    s = float(s)
-    if s < 60:
-        return f"{s:.1f} s"
-    if s < 3600:
-        return f"{int(s // 60)}m {int(s % 60):02d}s"
-    return f"{int(s // 3600)}h {int(s % 3600 // 60):02d}m"
-
-
-def clock(s):
-    s = int(s)
-    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
-
-
-def load_json(path, default):
-    try:
-        return read_json(path)
-    except (OSError, ValueError):
-        return default
-
-
-class Metrics(threading.Thread):
-    """Background sampler for CPU/RAM/GPU and the production ledger."""
-
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.values = {}
-
-    def run(self):
-        import psutil
-
-        psutil.cpu_percent()
-        tick = 0
-        while True:
-            values = {"cpu": psutil.cpu_percent(), "ram": psutil.virtual_memory()}
-            try:
-                out = subprocess.check_output(
-                    ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,"
-                     "clocks.sm,clocks.max.sm",
-                     "--format=csv,noheader,nounits"],
-                    text=True, creationflags=NO_WINDOW, timeout=5,
-                ).strip().split(", ")
-                values["gpu"] = [float(x) if x.replace(".", "").isdigit() else None for x in out]
-            except (OSError, subprocess.SubprocessError, ValueError):
-                values["gpu"] = None
-            if tick % 5 == 0:
-                values["corpus"] = self.corpus()
-            else:
-                values["corpus"] = self.values.get("corpus")
-            self.values = values
-            tick += 1
-            time.sleep(2)
-
-    @staticmethod
-    def corpus():
-        """Completed chunks of the production project, from the stage ledger (read-only)."""
-        sources = load_json("checkpoints/sources.json", None)
-        db_path = local("database/state.sqlite")
-        if not sources or not db_path.exists():
-            return None
-        try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
-            done = {row[0] for row in con.execute("SELECT path FROM stages")}
-            speakers = con.execute("SELECT count(DISTINCT speaker), sum(final) FROM assignment").fetchone()
-            con.close()
-        except sqlite3.Error:
-            return None
-        total = finished = 0
-        audio_total = audio_done = 0.0
-        per_file = {}
-        for fid, entry in sources.items():
-            done_here = 0
-            for chunk in entry["chunks"]:
-                key = f"{fid}/{chunk['index']:05d}"
-                paths = [f"outputs/diarization/{key}.json", f"outputs/transcripts/{key}.json",
-                         f"checkpoints/embeddings/{key}.zip", f"outputs/audio_cues/{key}.npz"]
-                length = chunk["core"][1] - chunk["core"][0]
-                total += 1
-                audio_total += length
-                if all(p in done for p in paths):
-                    finished += 1
-                    done_here += 1
-                    audio_done += length
-            per_file[entry["source"].replace("\\", "/")] = (fid, done_here, len(entry["chunks"]))
-        return {"chunks": total, "done": finished, "audio_total": audio_total, "audio_done": audio_done,
-                "speakers": speakers[0] or 0, "final_rows": speakers[1] or 0, "files": len(sources),
-                "per_file": per_file}
-
-
-class App(tk.Tk):
+class App(SourcesTab, SpeakersTab, TranscriptsTab, tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Audio Analysis — Control Room")
@@ -192,7 +50,13 @@ class App(tk.Tk):
         self.style()
         self.build()
         self.refresh_workspaces()
-        self.after(300, self.tick)
+        self.tick_id = self.after(300, self.tick)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        atexit.register(self.metrics.close)  # also stop nvidia-smi if the window is not closed normally
+
+    def close(self):
+        self.metrics.close()
+        self.destroy()
         self.after(800, lambda: self.load_sources())
 
     # ------------------------------------------------------------------ styling
@@ -310,61 +174,8 @@ class App(tk.Tk):
                 return i
         return 0
 
-    def sources(self):
-        from main import extensions
-
-        allowed = extensions(self.config())
-        names = []
-        for folder in ("Audios", "input_audio"):
-            if local(folder).is_dir():
-                names += [p.name for p in sorted(local(folder).iterdir())
-                          if p.is_file() and p.suffix.lower() in allowed]
-        return names
 
     # sources tab ------------------------------------------------------------
-    def build_sources(self, nb):
-        f = ttk.Frame(nb, style="Panel.TFrame")
-        nb.add(f, text="Sources")
-        bar = ttk.Frame(f, style="Panel.TFrame", padding=(8, 6))
-        bar.pack(fill="x")
-        ttk.Button(bar, text="+ Add files…", command=self.add_files, style="Accent.TButton").pack(side="left")
-        ttk.Button(bar, text="+ Add folder…", command=self.add_folder).pack(side="left", padx=6)
-        ttk.Label(bar, text="or path", style="Muted.TLabel").pack(side="left", padx=(8, 4))
-        self.path_entry = ttk.Entry(bar, width=48)
-        self.path_entry.pack(side="left")
-        self.path_entry.bind("<Return>", lambda e: self.add_path())
-        ttk.Button(bar, text="Add path", command=self.add_path).pack(side="left", padx=6)
-        ttk.Button(bar, text="Remove from list", command=self.remove_sources).pack(side="left", padx=(12, 0))
-        ttk.Button(bar, text="Refresh", command=lambda: self.load_sources(probe=True)).pack(side="left", padx=6)
-
-        cols = ("where", "format", "length", "fid", "chunks", "eta")
-        tree = ttk.Treeview(f, columns=cols, show="tree headings", selectmode="extended")
-        tree.heading("#0", text="File")
-        tree.column("#0", width=430)
-        for c, text, w in (("where", "Listed by", 130), ("format", "Format", 70), ("length", "Length", 90),
-                           ("fid", "File ID", 90), ("chunks", "Processed", 110), ("eta", "Estimate", 110)):
-            tree.heading(c, text=text)
-            tree.column(c, width=w, anchor="w")
-        for state, color in STATE_COLOR.items():
-            tree.tag_configure(state, foreground=color)
-        sb = ttk.Scrollbar(f, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        bottom = ttk.Frame(f, style="Panel.TFrame", padding=(8, 6))
-        bottom.pack(side="bottom", fill="x")
-        sb.pack(side="right", fill="y")
-        tree.pack(fill="both", expand=True)
-        self.src_tree = tree
-        self.src_info = ttk.Label(bottom, text="", style="Muted.TLabel")
-        self.src_info.pack(side="left")
-        self.src_buttons = [
-            ttk.Button(bottom, text="▶ Process selected", command=self.process_selected, style="Accent.TButton"),
-            ttk.Button(bottom, text="Benchmark selected", command=self.benchmark_selected),
-        ]
-        for b in reversed(self.src_buttons):
-            b.pack(side="right", padx=(6, 0))
-        tree.bind("<<TreeviewSelect>>", lambda e: self.update_source_info())
-        self.durations = {}
-        self.probing = False
 
     # tasks tab --------------------------------------------------------------
     def build_tasks(self, nb):
@@ -404,131 +215,12 @@ class App(tk.Tk):
         self.log.pack(fill="both", expand=True, padx=6, pady=6)
 
     # speakers tab ------------------------------------------------------------
-    def build_speakers(self, nb):
-        f = ttk.Frame(nb, style="Panel.TFrame")
-        nb.add(f, text="Speakers")
-        bar = ttk.Frame(f, style="Panel.TFrame", padding=(8, 6))
-        bar.pack(fill="x")
-        ttk.Label(bar, text="Workspace", style="Muted.TLabel").pack(side="left")
-        self.workspace = ttk.Combobox(bar, width=42, state="readonly")
-        self.workspace.pack(side="left", padx=6)
-        self.workspace.bind("<<ComboboxSelected>>", lambda e: self.on_tab(force=True))
-        ttk.Button(bar, text="Refresh", command=lambda: (self.refresh_workspaces(), self.on_tab(force=True))).pack(side="left")
-        self.speaker_info = ttk.Label(bar, text="", style="Muted.TLabel")
-        self.speaker_info.pack(side="left", padx=10)
-
-        body = ttk.Frame(f, style="Panel.TFrame")
-        body.pack(fill="both", expand=True)
-        cols = ("name", "alias", "minutes", "obs", "samples", "files", "final", "dups")
-        tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
-        for c, text, w in (("name", "Character name", 150), ("alias", "Alias →", 100), ("minutes", "Speaking", 80),
-                           ("obs", "Observations", 90), ("samples", "Samples", 70), ("files", "Files", 60),
-                           ("final", "Final", 50), ("dups", "Possible duplicates", 230)):
-            tree.heading(c, text=text)
-            tree.column(c, width=w, anchor="w")
-        tree["show"] = "tree headings"
-        tree.heading("#0", text="Speaker")
-        tree.column("#0", width=120)
-        tree.tag_configure("limited", foreground=AMBER)
-        sb = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        tree.bind("<<TreeviewSelect>>", lambda e: self.show_speaker())
-        self.speakers = tree
-
-        side = ttk.Frame(body, style="Panel.TFrame", padding=12, width=380)
-        side.pack(side="right", fill="y")
-        side.pack_propagate(False)
-        sb.pack(side="right", fill="y")
-        tree.pack(side="left", fill="both", expand=True)
-        self.sp_title = ttk.Label(side, text="Select a speaker", style="Big.TLabel")
-        self.sp_title.pack(anchor="w")
-        self.sp_meta = ttk.Label(side, text="", style="Muted.TLabel", wraplength=350, justify="left")
-        self.sp_meta.pack(anchor="w", pady=(2, 10))
-        ttk.Label(side, text="Character name", style="Muted.TLabel").pack(anchor="w")
-        self.sp_name = ttk.Entry(side)
-        self.sp_name.pack(fill="x")
-        ttk.Label(side, text="Alias of (duplicate → preferred ID, empty = none)", style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
-        self.sp_alias = ttk.Entry(side)
-        self.sp_alias.pack(fill="x")
-        ttk.Button(side, text="Save name + alias", command=self.save_speaker, style="Accent.TButton").pack(fill="x", pady=8)
-        ttk.Label(side, text="Samples (double-click to play)", style="Muted.TLabel").pack(anchor="w")
-        self.sp_samples = tk.Listbox(side, bg=PANEL2, fg=FG, selectbackground="#263449", relief="flat",
-                                     highlightthickness=0, font=("Consolas", 9), height=12)
-        self.sp_samples.pack(fill="both", expand=True)
-        self.sp_samples.bind("<Double-Button-1>", lambda e: self.play_selected())
-        row = ttk.Frame(side, style="Panel.TFrame")
-        row.pack(fill="x", pady=6)
-        ttk.Button(row, text="▶ Play", command=self.play_selected).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="■ Stop", command=self.stop_sound).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Button(row, text="Folder", command=self.open_speaker_folder).pack(side="left", fill="x", expand=True)
 
     # review tab --------------------------------------------------------------
-    def build_review(self, nb):
-        f = ttk.Frame(nb, style="Panel.TFrame")
-        nb.add(f, text="Review")
-        top = ttk.Frame(f, style="Panel.TFrame", padding=(8, 6))
-        top.pack(fill="x")
-        self.review_info = ttk.Label(top, text="", style="Muted.TLabel")
-        self.review_info.pack(side="left")
-        ttk.Button(top, text="Merge: alias B → A", command=self.merge_pair, style="Accent.TButton").pack(side="right")
-        ttk.Button(top, text="▶ Play B", command=lambda: self.play_pair(1)).pack(side="right", padx=6)
-        ttk.Button(top, text="▶ Play A", command=lambda: self.play_pair(0)).pack(side="right")
-        pane = ttk.PanedWindow(f, orient="vertical")
-        pane.pack(fill="both", expand=True)
-        dup = ttk.Treeview(pane, columns=("a", "b", "sim"), show="headings", height=10)
-        for c, t, w in (("a", "Speaker A", 160), ("b", "Speaker B", 160), ("sim", "Similarity", 100)):
-            dup.heading(c, text=t)
-            dup.column(c, width=w)
-        unc = ttk.Treeview(pane, columns=("obs", "sid", "detail"), show="headings")
-        for c, t, w in (("obs", "Uncertain observation (file/chunk/local label)", 330), ("sid", "Assigned", 120),
-                        ("detail", "Evidence", 520)):
-            unc.heading(c, text=t)
-            unc.column(c, width=w)
-        pane.add(dup, weight=1)
-        pane.add(unc, weight=1)
-        self.dups, self.uncertain = dup, unc
 
     # transcripts tab ---------------------------------------------------------
-    def build_transcripts(self, nb):
-        f = ttk.Frame(nb, style="Panel.TFrame")
-        nb.add(f, text="Transcripts")
-        bar = ttk.Frame(f, style="Panel.TFrame", padding=(8, 6))
-        bar.pack(fill="x")
-        self.tx_file = ttk.Combobox(bar, width=70, state="readonly")
-        self.tx_file.pack(side="left")
-        self.tx_file.bind("<<ComboboxSelected>>", lambda e: self.show_transcript())
-        self.tx_cues = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar, text="Show audio cues", variable=self.tx_cues, command=self.show_transcript).pack(side="left", padx=10)
-        ttk.Label(bar, text="Find", style="Muted.TLabel").pack(side="left", padx=(10, 4))
-        self.tx_find = ttk.Entry(bar, width=24)
-        self.tx_find.pack(side="left")
-        self.tx_find.bind("<Return>", lambda e: self.find_text())
-        self.tx_info = ttk.Label(bar, text="", style="Muted.TLabel")
-        self.tx_info.pack(side="left", padx=10)
-        self.tx = self.text_widget(f)
-        self.tx.tag_configure("time", foreground=MUTED)
-        self.tx.tag_configure("who", foreground=ACCENT)
-        self.tx.tag_configure("cue", foreground=AMBER)
-        self.tx.tag_configure("hit", background="#5a4a12")
-        sb = ttk.Scrollbar(f, orient="vertical", command=self.tx.yview)
-        self.tx.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.tx.pack(fill="both", expand=True, padx=6, pady=6)
 
     # settings tab ------------------------------------------------------------
-    def build_settings(self, nb):
-        f = ttk.Frame(nb, style="Panel.TFrame")
-        nb.add(f, text="Settings")
-        bar = ttk.Frame(f, style="Panel.TFrame", padding=(8, 6))
-        bar.pack(fill="x")
-        ttk.Button(bar, text="Save config.yaml", command=self.save_config, style="Accent.TButton").pack(side="left")
-        ttk.Button(bar, text="Reload", command=self.load_config).pack(side="left", padx=6)
-        ttk.Button(bar, text="Open project folder", command=lambda: os.startfile(ROOT)).pack(side="right")
-        ttk.Label(bar, text="Thresholds apply with Re-export. Chunking, diarization_step and samples_per_local are "
-                            "fixed once a corpus run has started.", style="Muted.TLabel").pack(side="left", padx=10)
-        self.cfg = self.text_widget(f, wrap="none")
-        self.cfg.pack(fill="both", expand=True, padx=6, pady=6)
-        self.load_config()
 
     # ------------------------------------------------------------------ process control
     def running_pid(self, status):
@@ -557,10 +249,9 @@ class App(tk.Tk):
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         log_path = local(f"logs/gui/{stamp}-{label}.log")
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(log_path, "w", encoding="utf-8")
-        self.child = subprocess.Popen([PYTHON, "-B", *args], cwd=ROOT, env=self.env, stdout=handle,
-                                      stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
-        handle.close()
+        with open(log_path, "w", encoding="utf-8") as handle:
+            self.child = subprocess.Popen([PYTHON, "-B", *args], cwd=ROOT, env=self.env, stdout=handle,
+                                          stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
         self.child_log, self.log_pos = log_path, 0
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
@@ -571,6 +262,8 @@ class App(tk.Tk):
         self.last_status_update = None
         self.tree.delete(*self.tree.get_children())
         self.nb.select(self.tab_index("Log" if label == "tests" else "Tasks"))
+        self.after_cancel(self.tick_id)  # switch to fast refresh now, not after the idle interval
+        self.tick_id = self.after(200, self.tick)
 
     def rate(self):
         """Processing hours per audio hour, from the last benchmark (None if never benchmarked)."""
@@ -652,7 +345,11 @@ class App(tk.Tk):
                 errors.append(f"{type(exc).__name__}: {exc}")
         if errors:
             self.message.configure(text=f"GUI refresh error: {errors[0]}"[:180])
-        self.after(1000, self.tick)
+        self.metrics.visible = self.state() != "iconic"
+        # 1 s while a job runs or background work reports in, 3 s when idle.
+        busy = (self.child is not None or (status or {}).get("state") in ("running", "starting")
+                or self.probing or not self.ui_queue.empty())
+        self.tick_id = self.after(1000 if busy else 3000, self.tick)
 
     def update_header(self, status):
         pid = self.running_pid(status)
@@ -759,19 +456,7 @@ class App(tk.Tk):
             file_state = "pending"
             for idx, chunk in entry["chunks"].items():
                 stages = chunk["stages"]
-                states = [stages.get(s, {}).get("state", "pending") for s in STAGES]
-                if "failed" in states:
-                    cstate = "failed"
-                elif "running" in states:
-                    cstate = "running"
-                elif all(s == "done" for s in states):
-                    cstate = "done"
-                elif "done" in states:
-                    cstate = "partial"
-                else:
-                    cstate = "pending"
-                if cstate == "running" and not pid:
-                    cstate = "interrupted"
+                cstate = live(rollup([stages.get(s, {}).get("state", "pending") for s in STAGES]), pid)
                 done_here += cstate == "done"
                 if cstate in ("running", "failed", "interrupted"):
                     file_state = cstate
@@ -787,24 +472,9 @@ class App(tk.Tk):
                     self.tree.see(cid)
                 for s in STAGES:
                     info = stages.get(s, {})
-                    st = info.get("state", "pending")
-                    if st == "running" and not pid:
-                        st = "interrupted"
-                    secs = info.get("seconds")
-                    if st == "running" and "began" in info:
-                        secs = time.time() - info["began"]
-                    detail = []
-                    if info.get("load"):
-                        detail.append(f"model load {info['load']:.1f} s")
-                    if info.get("realtime"):
-                        detail.append(f"{info['realtime']}× realtime")
-                    if info.get("split_lines"):
-                        detail.append(f"{info['split_lines']} lines split at speaker changes")
-                    if info.get("worker"):
-                        detail.append(info["worker"])
-                    if info.get("error"):
-                        detail.append(info["error"])
-                    self.node(f"s:{fid}:{idx}:{s}", cid, STAGE_TEXT[s], st, secs, " · ".join(detail))
+                    st = live(info.get("state", "pending"), pid)
+                    secs = time.time() - info["began"] if st == "running" and "began" in info else info.get("seconds")
+                    self.node(f"s:{fid}:{idx}:{s}", cid, STAGE_TEXT[s], st, secs, stage_detail(info))
             chunk_done += done_here
             if done_here == len(entry["chunks"]):
                 file_state = "done"
@@ -813,10 +483,9 @@ class App(tk.Tk):
             p1_running |= file_state == "running"
             self.node(f"f:{fid}", "p1", f"{fid} · {Path(entry['source']).stem[:70]}", file_state, None,
                       f"{done_here}/{len(entry['chunks'])} chunks")
-        p1_state ="done" if chunk_total and chunk_done == chunk_total else ("running" if p1_running else
-                                                                              ("partial" if chunk_done else "pending"))
-        if p1_state == "running" and not pid:
-            p1_state = "interrupted"
+        p1_state = "done" if chunk_total and chunk_done == chunk_total else ("running" if p1_running else
+                                                                               ("partial" if chunk_done else "pending"))
+        p1_state = live(p1_state, pid)
         self.node("p1", "run", "Pass 1 · local analysis per chunk", p1_state, None,
                   f"{chunk_done}/{chunk_total} chunks · {t.get('audio_done', 0) / 3600:.2f} h processed this run")
         p2 = status.get("pass2", {})
@@ -838,7 +507,7 @@ class App(tk.Tk):
         self.task_info.configure(text=f"{chunk_done}/{chunk_total} chunks complete in this run's view")
 
     def expand_running(self):
-        for iid, (text, values) in self.tree_cache.items():
+        for iid, (_, values) in self.tree_cache.items():
             if isinstance(values, tuple) and values and values[0] in ("running", "failed", "interrupted"):
                 parent = self.tree.parent(iid)
                 while parent:
@@ -864,7 +533,7 @@ class App(tk.Tk):
                 code = self.child.returncode
                 self.child = None
                 self.append_log(f"\n[process exited with code {code}]\n")
-                self.on_tab(force=True)
+                self.on_tab()
         elif status and not self.child_log:
             events = status.get("events", [])
             text = "\n".join(events[-300:])
@@ -885,266 +554,25 @@ class App(tk.Tk):
         self.log.configure(state="disabled")
 
     # ------------------------------------------------------------------ sources
-    def config(self):
-        import yaml
 
-        return yaml.safe_load(local("config.yaml").read_text(encoding="utf-8")) or {}
 
-    def set_input_files(self, files):
-        """Rewrite only the input_files line of config.yaml (comments are kept)."""
-        import yaml
 
-        from main import validate_cfg
 
-        text = local("config.yaml").read_text(encoding="utf-8")
-        line = "input_files: " + json.dumps(files, ensure_ascii=False)
-        if re.search(r"(?m)^input_files:.*$", text):
-            text = re.sub(r"(?m)^input_files:.*$", lambda m: line, text, count=1)
-        else:
-            text = text.rstrip("\n") + "\n" + line + "\n"
-        validate_cfg(yaml.safe_load(text))
-        with atomic("config.yaml") as tmp:
-            tmp.write_text(text, encoding="utf-8")
-        self.load_config()
 
-    def source_rows(self):
-        from main import extensions
 
-        cfg = self.config()
-        allowed = extensions(cfg)
-        rows, seen = [], set()
 
-        def add(rel, where):
-            rel = rel.replace("\\", "/")
-            if rel in seen:
-                return
-            seen.add(rel)
-            rows.append({"path": rel, "where": where, "seconds": self.durations.get(rel), "chunks": None})
 
-        for d in cfg.get("input_dirs") or []:
-            try:
-                folder = local(d)
-            except ValueError:
-                continue
-            if folder.is_dir():
-                for p in sorted(folder.iterdir()):
-                    if p.is_file() and p.suffix.lower() in allowed:
-                        add(str(p.relative_to(ROOT)), f"folder {d}/")
-        for entry in cfg.get("input_files") or []:
-            add(entry, "file list")
-        corpus = (self.metrics.values.get("corpus") or self.metrics.corpus() or {})
-        per_file = corpus.get("per_file", {})
-        for rel in per_file:
-            add(rel, "registered")
-        for r in rows:
-            fid, done, total = per_file.get(r["path"], (None, 0, 0))
-            r["fid"] = fid
-            r["chunks"] = "new" if fid is None else ("done" if total and done == total else f"{done}/{total} chunks")
-            r["exists"] = local(r["path"]).is_file() if not r["path"].startswith("..") else False
-        return rows
 
-    def load_sources(self, probe=False):
-        rows = self.source_rows()
-        selected = set(self.src_tree.selection())
-        self.src_tree.delete(*self.src_tree.get_children())
-        rate = self.rate()
-        for r in rows:
-            state = ("failed" if not r["exists"] else "done" if r["chunks"] == "done"
-                     else "partial" if r["fid"] and not r["chunks"].startswith("0/") else "pending")
-            secs = r["seconds"]
-            eta = fmt_seconds(secs * rate) if (secs and rate and r["chunks"] != "done") else ""
-            self.src_tree.insert("", "end", iid=r["path"], text=r["path"], tags=(state,), values=(
-                r["where"], Path(r["path"]).suffix.lstrip(".").upper(), fmt_seconds(secs) if secs else "…",
-                r["fid"] or "", ("missing!" if not r["exists"] else r["chunks"]), eta))
-        for iid in selected:
-            if self.src_tree.exists(iid):
-                self.src_tree.selection_add(iid)
-        self.update_source_info()
-        missing = [r["path"] for r in rows if r["exists"] and r["path"] not in self.durations]
-        if missing and not self.probing:
-            self.probing = True
-            threading.Thread(target=self.probe, args=(missing,), daemon=True).start()
 
-    def probe(self, paths):
-        from audio import duration
 
-        for p in paths:
-            try:
-                self.durations[p] = duration(p)
-            except Exception:
-                self.durations[p] = None
-        self.probing = False
-        self.ui_queue.put(self.load_sources)
 
-    def update_source_info(self):
-        rows = {r["path"]: r for r in self.source_rows()}
-        sel = [rows[i] for i in self.src_tree.selection() if i in rows]
-        pool = sel or list(rows.values())
-        hours = sum(r["seconds"] or 0 for r in pool) / 3600
-        todo = sum(r["seconds"] or 0 for r in pool if r["chunks"] != "done") / 3600
-        what = f"{len(sel)} selected" if sel else f"{len(rows)} files"
-        self.src_info.configure(text=f"{what} · {hours:.1f} h audio · {todo:.1f} h to process · {self.estimate(todo)}")
 
-    def add_files(self):
-        from main import extensions
 
-        pattern = " ".join("*" + e for e in sorted(extensions(self.config())))
-        paths = filedialog.askopenfilenames(title="Choose audio or video files",
-                                            filetypes=[("Audio / video", pattern), ("All files", "*.*")])
-        if paths:
-            self.add_paths([Path(p) for p in paths])
-
-    def add_folder(self):
-        folder = filedialog.askdirectory(title="Choose a folder with audio files")
-        if folder:
-            self.add_paths([Path(folder)])
-
-    def add_path(self):
-        text = self.path_entry.get().strip().strip('"')
-        if not text:
-            return
-        path = Path(text)
-        if not path.is_absolute():
-            path = ROOT / path
-        if not path.exists():
-            messagebox.showerror("Not found", f"No such file or folder:\n{path}")
-            return
-        self.path_entry.delete(0, "end")
-        self.add_paths([path])
-
-    def add_paths(self, paths):
-        """Files inside the project are listed in place; files elsewhere are copied into input_audio/."""
-        from main import RESERVED, extensions
-
-        allowed = extensions(self.config())
-        files = []
-        for p in paths:
-            if p.is_dir():
-                files += [q for q in sorted(p.iterdir()) if q.is_file() and q.suffix.lower() in allowed]
-            elif p.suffix.lower() in allowed:
-                files.append(p)
-            else:
-                messagebox.showwarning("Unsupported", f"{p.name}: extension not in audio_extensions (Settings).")
-        if not files:
-            return
-        inside, outside = [], []
-        for p in files:
-            try:
-                rel = p.resolve().relative_to(ROOT)
-                if rel.parts[0].lower() in RESERVED or rel.parts[0].startswith("."):
-                    messagebox.showwarning("Not allowed", f"{rel}: managed project folder; choose another file.")
-                    continue
-                inside.append(str(rel).replace("\\", "/"))
-            except ValueError:
-                outside.append(p)
-        if inside:
-            cfg = self.config()
-            dirs = [str(d).strip("/").lower() for d in cfg.get("input_dirs") or []]
-            listed = list(cfg.get("input_files") or [])
-            for rel in inside:
-                parent = str(Path(rel).parent).replace("\\", "/").lower()
-                if parent not in dirs and rel not in listed:
-                    listed.append(rel)
-            try:
-                self.set_input_files(listed)
-            except Exception as exc:
-                messagebox.showerror("Could not add", str(exc))
-        if outside:
-            size = sum(p.stat().st_size for p in outside) / 2**30
-            if messagebox.askyesno(
-                "Copy into project",
-                f"{len(outside)} file(s) ({size:.2f} GB) are outside the project folder.\n\n"
-                "The pipeline only works on files inside the project, so they will be COPIED into input_audio/. "
-                "The originals are only read, never changed.\n\nCopy now?",
-            ):
-                threading.Thread(target=self.copy_in, args=(outside,), daemon=True).start()
-        self.load_sources()
-
-    def copy_in(self, paths):
-        target_dir = local("input_audio")
-        target_dir.mkdir(exist_ok=True)
-        for n, src in enumerate(paths, 1):
-            name = re.sub(r'[<>:"/\\|?*]', "_", src.name).rstrip(" .")
-            dest = target_dir / name
-            stem, k = dest.stem, 1
-            while dest.exists():
-                dest = target_dir / f"{stem} ({k}){dest.suffix}"
-                k += 1
-            dest = local(dest)
-            total, copied = src.stat().st_size, 0
-            with atomic(dest) as tmp, open(src, "rb") as fin, open(tmp, "wb") as fout:
-                while chunk := fin.read(8 << 20):
-                    fout.write(chunk)
-                    copied += len(chunk)
-                    msg = f"Copying {n}/{len(paths)} {src.name}: {copied / max(total, 1) * 100:.0f} %"
-                    self.ui_queue.put(lambda m=msg: self.src_info.configure(text=m))
-        self.ui_queue.put(self.load_sources)
-
-    def remove_sources(self):
-        sel = list(self.src_tree.selection())
-        if not sel:
-            return
-        cfg = self.config()
-        listed = list(cfg.get("input_files") or [])
-        removable = [s for s in sel if s in listed]
-        other = [s for s in sel if s not in listed]
-        if removable:
-            self.set_input_files([x for x in listed if x not in removable])
-        if other:
-            messagebox.showinfo(
-                "Not removed",
-                "These come from an input folder or are already registered, so they stay part of the project:\n\n"
-                + "\n".join(other[:8]) + "\n\nNo audio file is ever deleted by this tool.",
-            )
-        self.load_sources()
-
-    def selected_sources(self):
-        rows = {r["path"]: r for r in self.source_rows()}
-        sel = [rows[i] for i in self.src_tree.selection() if i in rows]
-        if not sel:
-            messagebox.showinfo("Select files", "Select one or more files in the list first.")
-            return []
-        bad = [r["path"] for r in sel if not r["exists"]]
-        if bad:
-            messagebox.showerror("Missing", "Missing on disk:\n" + "\n".join(bad))
-            return []
-        return sel
-
-    def process_selected(self):
-        sel = self.selected_sources()
-        if not sel:
-            return
-        todo = sum(r["seconds"] or 0 for r in sel if r["chunks"] != "done") / 3600
-        if messagebox.askyesno("Process selected",
-                               f"Process {len(sel)} file(s) ({todo:.1f} h to do, {self.estimate(todo)})?\n\n"
-                               "Speaker IDs are shared with everything processed before."):
-            self.launch(["src/main.py", "run", "--files", *[r["path"] for r in sel]], "run")
-
-    def benchmark_selected(self):
-        sel = self.selected_sources()
-        if len(sel) != 1:
-            if sel:
-                messagebox.showinfo("Benchmark", "Select exactly one file to benchmark it in full.")
-            return
-        self.launch(["src/main.py", "benchmark", "--files", sel[0]["path"], "--full"], "benchmark")
 
     # ------------------------------------------------------------------ workspace data
-    def refresh_workspaces(self):
-        options = ["Production project"]
-        temp = local("temp")
-        if temp.is_dir():
-            options += [f"Benchmark · {p.name}" for p in sorted(temp.glob("benchmark-*"), reverse=True)]
-        current = self.workspace.get()
-        self.workspace["values"] = options
-        self.workspace.set(current if current in options else options[0])
 
-    def base(self):
-        w = self.workspace.get()
-        if w.startswith("Benchmark · "):
-            return "temp/" + w.split(" · ", 1)[1] + "/"
-        return ""
 
-    def on_tab(self, force=False):
+    def on_tab(self):
         tab = self.nb.tab(self.nb.select(), "text")
         if tab == "Sources":
             self.load_sources()
@@ -1155,281 +583,26 @@ class App(tk.Tk):
         elif tab == "Transcripts":
             self.load_transcript_list()
 
-    def mappings(self):
-        base = self.base()
-        return (load_json(base + "mappings/speaker_names.json", {}),
-                load_json(base + "mappings/speaker_aliases.json", {}))
 
-    def load_speakers(self):
-        base = self.base()
-        names, aliases = self.mappings()
-        tree = self.speakers
-        selected = tree.selection()
-        tree.delete(*tree.get_children())
-        folder = local(base + "speaker_bank")
-        self.meta = {}
-        if folder.is_dir():
-            for d in sorted(folder.iterdir()):
-                meta = load_json(str(d.relative_to(ROOT)) + "/metadata.json", None)
-                if not meta:
-                    continue
-                sid = meta["speaker_id"]
-                self.meta[sid] = (meta, d)
-                dups = ", ".join(f"{k} ({v:.2f})" for k, v in list(meta.get("potential_duplicates", {}).items())[:3])
-                tree.insert("", "end", iid=sid, text=sid, values=(
-                    names.get(sid) or "", aliases.get(sid) or "", fmt_seconds(meta["speaking_seconds"]),
-                    meta.get("observations", ""), len(meta["samples"]), len(meta.get("seconds_by_file", {})),
-                    "yes" if meta.get("finalized") else "", dups),
-                    tags=("limited",) if meta.get("limited_evidence") else ())
-        named = sum(1 for v in names.values() if v)
-        self.speaker_info.configure(text=f"{len(self.meta)} speakers · {named} named · {len(aliases)} aliases · "
-                                         f"amber = fewer than 10 samples")
-        if selected and tree.exists(selected[0]):
-            tree.selection_set(selected[0])
 
-    def show_speaker(self):
-        sel = self.speakers.selection()
-        if not sel:
-            return
-        sid = sel[0]
-        meta, folder = self.meta[sid]
-        names, aliases = self.mappings()
-        self.sp_title.configure(text=sid)
-        files = ", ".join(f"{k} {v / 60:.1f} min" for k, v in meta.get("seconds_by_file", {}).items())
-        self.sp_meta.configure(text=f"Speaking {fmt_seconds(meta['speaking_seconds'])} · {meta.get('observations')} "
-                                    f"observations · {'finalized' if meta.get('finalized') else 'provisional'}\n{files}")
-        self.sp_name.delete(0, "end")
-        self.sp_name.insert(0, names.get(sid) or "")
-        self.sp_alias.delete(0, "end")
-        self.sp_alias.insert(0, aliases.get(sid) or "")
-        self.sp_samples.delete(0, "end")
-        for s in meta["samples"]:
-            self.sp_samples.insert("end", f"{s['file']}  {s['file_id']}  {clock(s['start'])}  "
-                                          f"{s['end'] - s['start']:.1f}s{'  (joined)' if s.get('concatenated') else ''}")
 
-    def save_speaker(self):
-        sel = self.speakers.selection()
-        if not sel:
-            return
-        sid = sel[0]
-        base = self.base()
-        names, aliases = self.mappings()
-        name = self.sp_name.get().strip() or None
-        alias = self.sp_alias.get().strip() or None
-        if alias and (not re.fullmatch(r"speaker-\d{4,}", alias) or alias == sid):
-            messagebox.showerror("Alias", "Alias must be another ID like speaker-0001.")
-            return
-        trial = dict(aliases)
-        if alias:
-            trial[sid] = alias
-        else:
-            trial.pop(sid, None)
-        try:
-            for k in trial:
-                resolve(k, trial)
-        except ValueError as exc:
-            messagebox.showerror("Alias", str(exc))
-            return
-        if self.running_pid(read_status()) and (read_status() or {}).get("pass2", {}).get("labels", {}).get("state") == "running":
-            messagebox.showwarning("Busy", "Export is writing the name file right now. Try again in a moment.")
-            return
-        names[sid] = name
-        self.write_mapping(base + "mappings/speaker_names.json", names)
-        self.write_mapping(base + "mappings/speaker_aliases.json", trial)
-        self.load_speakers()
-        self.speakers.selection_set(sid)
 
-    @staticmethod
-    def write_mapping(path, data):
-        local(path).parent.mkdir(parents=True, exist_ok=True)
-        with atomic(path) as tmp:
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def play(self, path):
-        import winsound
 
-        path = local(path)
-        if path.is_file():
-            winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
 
-    def stop_sound(self):
-        import winsound
 
-        winsound.PlaySound(None, 0)
-
-    def play_selected(self):
-        sel = self.speakers.selection()
-        pick = self.sp_samples.curselection()
-        if not sel:
-            return
-        meta, folder = self.meta[sel[0]]
-        idx = pick[0] if pick else 0
-        if meta["samples"]:
-            self.play(str(folder.relative_to(ROOT)) + "/" + meta["samples"][idx]["file"])
-
-    def open_speaker_folder(self):
-        sel = self.speakers.selection()
-        if sel:
-            os.startfile(self.meta[sel[0]][1])
 
     # review --------------------------------------------------------------------
-    def load_review(self):
-        base = self.base()
-        report = load_json(base + "outputs/review/speaker_review.json", None)
-        names, _ = self.mappings()
-        self.dups.delete(*self.dups.get_children())
-        self.uncertain.delete(*self.uncertain.get_children())
-        if not report:
-            self.review_info.configure(text="No review report yet (created by pass 2).")
-            return
 
-        def label(sid):
-            return f"{sid} {('· ' + names[sid]) if names.get(sid) else ''}"
 
-        for d in report["potential_duplicates"]:
-            self.dups.insert("", "end", values=(label(d["a"]), label(d["b"]), f"{d['similarity']:.3f}"))
-        for u in report["uncertain_observations"]:
-            if u.get("weak_evidence"):
-                detail = f"single excerpt · best {u['best_similarity']:.3f} vs second {u['second_similarity']:.3f}"
-            else:
-                own = u.get("own_similarity")
-                detail = (f"own group {own:.3f} · " if own is not None else "alone in its group · ") + \
-                         f"closest other {u['closest_other']} {u['other_similarity']:.3f}"
-            self.uncertain.insert("", "end", values=(u["observation"], u["speaker_id"], detail))
-        self.review_info.configure(text=f"{report['speaker_count']} speakers · {len(report['potential_duplicates'])} "
-                                        f"possible duplicate pairs · {len(report['uncertain_observations'])} uncertain · "
-                                        f"{len(report.get('observations_without_embedding', []))} without embedding")
 
-    def pair(self):
-        sel = self.dups.selection()
-        if not sel:
-            return None
-        a, b, _ = self.dups.item(sel[0], "values")
-        return a.split()[0], b.split()[0]
-
-    def play_pair(self, which):
-        p = self.pair()
-        if not p:
-            return
-        sid = p[which]
-        folder = self.base() + "speaker_bank/" + sid
-        meta = load_json(folder + "/metadata.json", None)
-        if meta and meta["samples"]:
-            self.play(folder + "/" + meta["samples"][0]["file"])
-
-    def merge_pair(self):
-        p = self.pair()
-        if not p:
-            return
-        a, b = p
-        if not messagebox.askyesno("Merge", f"Mark {b} as a duplicate of {a}?\n\nThis only adds an alias "
-                                            f"({b} → {a}); transcripts are not rewritten."):
-            return
-        names, aliases = self.mappings()
-        trial = dict(aliases, **{b: a})
-        try:
-            for k in trial:
-                resolve(k, trial)
-        except ValueError as exc:
-            messagebox.showerror("Alias", str(exc))
-            return
-        self.write_mapping(self.base() + "mappings/speaker_aliases.json", trial)
-        self.review_info.configure(text=f"Alias saved: {b} → {a}")
 
     # transcripts -----------------------------------------------------------------
-    def load_transcript_list(self):
-        folder = local(self.base() + "outputs/combined")
-        items = []
-        if folder.is_dir():
-            for p in sorted(folder.glob("audio-*.json")):
-                try:
-                    with open(p, encoding="utf-8") as f:
-                        head = f.read(600)
-                    m = re.search(r'"source":\s*"([^"]+)"', head)
-                    src = Path(m.group(1).replace("\\\\", "/")).stem if m else ""
-                except OSError:
-                    src = ""
-                items.append(f"{p.stem} · {src}")
-        current = self.tx_file.get()
-        self.tx_file["values"] = items
-        if items and current not in items:
-            self.tx_file.current(0)
-            self.show_transcript()
 
-    def show_transcript(self):
-        choice = self.tx_file.get()
-        if not choice:
-            return
-        fid = choice.split(" · ")[0]
-        data = load_json(self.base() + f"outputs/combined/{fid}.json", None)
-        if not data:
-            return
-        names, aliases = self.mappings()
-        rows = [(r["start"], 0, r) for r in data["dialogue"]]
-        if self.tx_cues.get():
-            rows += [(c["start"], 1, c) for c in data["audio_cues"] if c["event"] not in ("Speech",)]
-        rows.sort(key=lambda r: (r[0], r[1]))
-        self.tx.configure(state="normal")
-        self.tx.delete("1.0", "end")
-        for start, kind, r in rows:
-            self.tx.insert("end", f"[{clock(start)}] ", "time")
-            if kind == 0:
-                sid = r["speaker_id"]
-                who = "unknown"
-                if sid:
-                    try:
-                        canonical = resolve(sid, aliases)
-                    except ValueError:
-                        canonical = sid
-                    who = names.get(canonical) or canonical
-                    if canonical != sid:
-                        who += f" ({sid})"
-                self.tx.insert("end", f"{who}: ", "who")
-                self.tx.insert("end", r["text"] + "\n")
-            else:
-                self.tx.insert("end", f"♪ {r['event']} until {clock(r['end'])} ({r['score']:.2f})\n", "cue")
-        self.tx.configure(state="disabled")
-        speakers = len({r["speaker_id"] for r in data["dialogue"]})
-        self.tx_info.configure(text=f"{len(data['dialogue'])} lines · {speakers} voices · {len(data['audio_cues'])} cues")
 
-    def find_text(self):
-        needle = self.tx_find.get().strip()
-        self.tx.tag_remove("hit", "1.0", "end")
-        if not needle:
-            return
-        pos, first, count = "1.0", None, 0
-        while True:
-            pos = self.tx.search(needle, pos, stopindex="end", nocase=True)
-            if not pos:
-                break
-            end = f"{pos}+{len(needle)}c"
-            self.tx.tag_add("hit", pos, end)
-            first = first or pos
-            count += 1
-            pos = end
-        if first:
-            self.tx.see(first)
-        self.tx_info.configure(text=f"{count} matches")
 
     # settings --------------------------------------------------------------------
-    def load_config(self):
-        self.cfg.delete("1.0", "end")
-        self.cfg.insert("1.0", local("config.yaml").read_text(encoding="utf-8"))
 
-    def save_config(self):
-        import yaml
-
-        from main import validate_cfg
-
-        text = self.cfg.get("1.0", "end-1c")
-        try:
-            validate_cfg(yaml.safe_load(text))
-        except Exception as exc:
-            messagebox.showerror("Invalid config", f"{type(exc).__name__}: {exc}")
-            return
-        with atomic("config.yaml") as tmp:
-            tmp.write_text(text, encoding="utf-8")
-        messagebox.showinfo("Saved", "config.yaml saved. Use Re-export to apply new thresholds.")
 
 
 if __name__ == "__main__":

@@ -2,8 +2,9 @@
 
 `serve` keeps one GPU process alive for the whole run: pyannote, Whisper and ECAPA are
 loaded once and reused for every chunk, but stages still run one after another on the
-GPU. Single-stage mode (`inference.py <stage> <job.json>`) is kept for YAMNet on the CPU
-and for the component benchmark.
+GPU. `serve --cpu` is a second long-lived process for YAMNet cues: it never loads the
+CUDA libraries or torch. Single-stage mode (`inference.py <stage> <job.json>`) is kept
+for the component benchmark.
 """
 
 import gc
@@ -280,6 +281,32 @@ def clean_intervals(turns, left, right):
     return spans
 
 
+def clip_candidates(spans):
+    """Cut one speaker's clean turns into 3-8 s clips; each clip is a tuple of (start, end) parts."""
+    candidates = []
+    for a, b in spans:
+        while b - a >= 3:
+            end = min(b, a + 8)
+            if b - end < 3 and b - a <= 10:
+                end = b
+            candidates.append(((a, end),))
+            a = end
+    if not candidates:
+        # Short-line voices: join this speaker's clean turns into 3-8 s clips so
+        # they still get voice evidence. Such clips are flagged as concatenated.
+        group = []
+        for a, b in spans:
+            if b - a < 0.8:
+                continue
+            group.append((a, min(b, a + 8)))
+            if sum(y - x for x, y in group) >= 3:
+                candidates.append(tuple(group))
+                group = []
+        if group and not candidates and sum(y - x for x, y in group) >= 1.5:
+            candidates.append(tuple(group))
+    return candidates
+
+
 def embed(job):
     import io
     import json
@@ -333,30 +360,9 @@ def embed(job):
             return float(frames.mean()) if len(frames) else 0.0
 
         for speaker, spans in clean.items():
-            candidates = []
-            for a, b in spans:
-                while b - a >= 3:
-                    end = min(b, a + 8)
-                    if b - end < 3 and b - a <= 10:
-                        end = b
-                    candidates.append(((a, end),))
-                    a = end
-            if not candidates:
-                # Short-line voices: join this speaker's clean turns into 3-8 s clips so
-                # they still get voice evidence. Such clips are flagged as concatenated.
-                group = []
-                for a, b in spans:
-                    if b - a < 0.8:
-                        continue
-                    group.append((a, min(b, a + 8)))
-                    if sum(y - x for x, y in group) >= 3:
-                        candidates.append(tuple(group))
-                        group = []
-                if group and not candidates and sum(y - x for x, y in group) >= 1.5:
-                    candidates.append(tuple(group))
             candidates = [
                 (parts, sum(score(a, b) * (b - a) for a, b in parts) / sum(b - a for a, b in parts))
-                for parts in candidates
+                for parts in clip_candidates(spans)
             ]
             candidates.sort(
                 key=lambda p: (-p[1], -sum(b - a for a, b in p[0]), p[0][0][0])
@@ -406,7 +412,7 @@ MARKER = "@@RESULT "
 
 
 def serve():
-    """Persistent GPU worker: one JSON request per stdin line, one marked reply line."""
+    """Persistent worker (GPU, or CPU cues with --cpu): one JSON request per stdin line, one marked reply line."""
     import json
     import traceback
 
@@ -425,12 +431,12 @@ def serve():
             reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         finally:
             STAGE[0] = None
-            try:
-                import torch
-
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
+            torch = sys.modules.get("torch")  # never import it here: the CPU cue worker has no use for it
+            if torch is not None:
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
         sys.stdout.write(MARKER + json.dumps(reply) + "\n")
         sys.stdout.flush()
 
@@ -440,7 +446,8 @@ if __name__ == "__main__":
     import os
 
     # Native libraries for CTranslate2 are shipped with CUDA PyTorch on Windows.
-    if sys.argv[1] != "cue":
+    # "cue" and "serve --cpu" (the persistent YAMNet worker) run on the CPU without them.
+    if sys.argv[1] != "cue" and "--cpu" not in sys.argv:
         ffmpeg_dll = os.add_dll_directory(str(local("tools/bin")))
         dll = os.add_dll_directory(str(local(".venv/Lib/site-packages/torch/lib")))
     if sys.argv[1] == "serve":

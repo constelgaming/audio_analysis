@@ -224,6 +224,7 @@ def mark(job, stage, state, **detail):
 
 
 def worker(stage, jobfile):
+    """Run one stage in a fresh process (component benchmark); runs use the persistent workers."""
     import os
 
     # Library deprecation chatter would bury the progress lines; errors still print.
@@ -237,21 +238,28 @@ def worker(stage, jobfile):
 
 
 class GpuWorker:
-    """One long-lived process that keeps pyannote, Whisper and ECAPA loaded.
+    """One long-lived inference process; by default the GPU one that keeps pyannote, Whisper and ECAPA loaded.
 
     Requests are handled strictly one at a time, so GPU stages never overlap. If the
     process dies (for example a driver reset), it is restarted for the next request.
+    With cpu=True it is the YAMNet cue worker instead: no CUDA libraries, kept open
+    for the whole run so each chunk skips Python and library start-up.
     """
 
-    def __init__(self):
+    def __init__(self, cpu=False):
         self.proc = None
+        self.cpu = cpu
 
     def start(self):
         import os
 
         env = dict(os.environ, PYTHONWARNINGS="ignore")
+        if self.cpu:
+            # numpy only pads and reshapes here (YAMNet has its own threads); one BLAS thread
+            # avoids ~480 MB of per-thread buffers OpenBLAS reserves at import.
+            env["OPENBLAS_NUM_THREADS"] = "1"
         self.proc = subprocess.Popen(
-            [sys.executable, "-B", str(local("src/inference.py")), "serve"],
+            [sys.executable, "-B", str(local("src/inference.py")), "serve", *(["--cpu"] if self.cpu else [])],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             creationflags=NO_WINDOW,
@@ -304,7 +312,7 @@ def clear_chunks():
             shutil.rmtree(local(item), ignore_errors=True)
 
 
-def prepare(job, need_cue, bench):
+def prepare(job, need_cue, bench, cue_worker):
     """CPU side, run ahead of the GPU: decode the chunk and score YAMNet cues."""
     local(CHUNKS).mkdir(parents=True, exist_ok=True)
     temp = Path(tempfile.mkdtemp(dir=local(CHUNKS)))
@@ -322,7 +330,9 @@ def prepare(job, need_cue, bench):
         write_json(jobfile, job)
         if need_cue:
             mark(job, "cue", "running")
-            worker("cue", jobfile)
+            times = cue_worker.call("cue", jobfile)
+            if bench:
+                write_json(temp / f"cue-{job['device']}.json", times)
             mark(job, "cue", "done", worker="CPU")
     except BaseException as exc:
         mark(job, "cue" if "decode_time" in locals() else "decode", "failed", error=str(exc)[:300])
@@ -388,7 +398,7 @@ def process(db, gpu, prepared, bench, timings):
         cleanup(temp)
 
 
-def pipeline(db, pending, bench, timings, total, remaining):
+def pipeline(db, pending, bench, timings, remaining):
     """Producer thread prepares chunk n+1 on the CPU while the GPU works on chunk n."""
     import queue
     import threading
@@ -396,13 +406,14 @@ def pipeline(db, pending, bench, timings, total, remaining):
     need_cue = {id(j): not complete(db, j["cue"]) for j in pending}
     ready = queue.Queue(maxsize=1)
     stop = threading.Event()
+    cue_worker = GpuWorker(cpu=True)  # used only by the producer thread
 
     def produce():
         for j in pending:
             if stop.is_set():
                 return
             try:
-                item = ("ok", prepare(j, need_cue[id(j)], bench))
+                item = ("ok", prepare(j, need_cue[id(j)], bench, cue_worker))
             except BaseException as exc:  # handed to the consumer, which re-raises
                 item = ("error", exc)
             while not stop.is_set():
@@ -458,6 +469,7 @@ def pipeline(db, pending, bench, timings, total, remaining):
             except queue.Empty:
                 break
         producer.join(timeout=60)
+        cue_worker.close(kill=producer.is_alive())
         watch.close()
         gpu.close()
 
@@ -494,6 +506,60 @@ def validate_cfg(cfg):
         raise ValueError("min_clips")
 
 
+MODEL_FOLDERS = ("community", "whisper", "ecapa", "yamnet")
+
+
+def check_models():
+    for folder in MODEL_FOLDERS:
+        if not local(f"models/{folder}/revision.json").is_file():
+            raise RuntimeError(
+                f"Missing verified {folder} model. Complete setup before starting a full pipeline benchmark or run."
+            )
+
+
+def check_settings(cfg, base):
+    """Stored outputs are only valid for the model revisions and settings that produced them."""
+    signature = {
+        "revisions": {k: read_json(f"models/{k}/revision.json")["sha"] for k in MODEL_FOLDERS},
+        "samples_per_local": cfg["samples_per_local"],
+        "diarization_step": cfg.get("diarization_step", 0.1),
+        "language": cfg.get("language", "en"),
+    }
+    settings = base + "checkpoints/inference-settings.json"
+    if local(settings).exists() and read_json(settings) != signature:
+        raise ValueError(
+            "Inference models or sample selection changed. Restore the recorded settings or use a separate project."
+        )
+    write_json(settings, signature)
+
+
+def benchmark_paths(cfg, paths, targets, source):
+    """Chosen files, the one file matching --source, or benchmark_files spread across the inputs."""
+    if targets:
+        return targets
+    if source:
+        paths = [p for p in paths if source.lower() in p.name.lower()]
+        if len(paths) != 1:
+            raise ValueError(f"--source must match exactly one input file, matched {len(paths)}")
+        return paths
+    count = min(cfg["benchmark_files"], len(paths))
+    return [paths[round(i * (len(paths) - 1) / max(1, count - 1))] for i in range(count)]
+
+
+def write_sources(base, files):
+    """checkpoints/sources.json: the chunk grid of every registered file (read by the GUI)."""
+    write_json(
+        base + "checkpoints/sources.json",
+        {
+            fid: {
+                "source": jobs[0]["source"],
+                "chunks": [{"index": j["index"], "core": j["span"][:2], "decoded": j["span"][2:]} for j in jobs],
+            }
+            for fid, jobs in files.items()
+        },
+    )
+
+
 def run(mode, source=None, full=False, chosen=None):
     import yaml
 
@@ -503,11 +569,7 @@ def run(mode, source=None, full=False, chosen=None):
     validate_cfg(cfg)
     offline_export = mode in ("export", "preview", "finalize")
     if not offline_export:
-        for folder in ("community", "whisper", "ecapa", "yamnet"):
-            if not local(f"models/{folder}/revision.json").is_file():
-                raise RuntimeError(
-                    f"Missing verified {folder} model. Complete setup before starting a full pipeline benchmark or run."
-                )
+        check_models()
     bench = mode == "benchmark"
     base = ("temp/benchmark-" + str(time.time_ns()) + "/") if bench else ""
     if ST:
@@ -515,34 +577,11 @@ def run(mode, source=None, full=False, chosen=None):
     local(base + "database").mkdir(parents=True, exist_ok=True)
     paths = inputs(cfg, required=not chosen and mode in ("run", "resume", "benchmark"))
     targets = [check_input(f, cfg) for f in chosen] if chosen else None
-    if bench and targets:
-        paths = targets
-    elif bench and source:
-        paths = [p for p in paths if source.lower() in p.name.lower()]
-        if len(paths) != 1:
-            raise ValueError(f"--source must match exactly one input file, matched {len(paths)}")
-    elif bench:
-        count = min(cfg["benchmark_files"], len(paths))
-        paths = [
-            paths[round(i * (len(paths) - 1) / max(1, count - 1))] for i in range(count)
-        ]
+    if bench:
+        paths = benchmark_paths(cfg, paths, targets, source)
     with contextlib.closing(database(base + "database/state.sqlite")) as db:
         if not offline_export:
-            signature = {
-                "revisions": {
-                    k: read_json(f"models/{k}/revision.json")["sha"]
-                    for k in ("community", "whisper", "ecapa", "yamnet")
-                },
-                "samples_per_local": cfg["samples_per_local"],
-                "diarization_step": cfg.get("diarization_step", 0.1),
-                "language": cfg.get("language", "en"),
-            }
-            settings = base + "checkpoints/inference-settings.json"
-            if local(settings).exists() and read_json(settings) != signature:
-                raise ValueError(
-                    "Inference models or sample selection changed. Restore the recorded settings or use a separate project."
-                )
-            write_json(settings, signature)
+            check_settings(cfg, base)
         # Everything registered earlier stays part of the project (its speakers keep their IDs);
         # this run processes the chosen files, or every input when none were chosen.
         registered = [r[0] for r in db.execute("SELECT path FROM sources ORDER BY id")]
@@ -561,23 +600,8 @@ def run(mode, source=None, full=False, chosen=None):
         files = collect(db, universe, cfg, base, bench, full)
         wanted = {str(p.relative_to(local("."))) for p in targets}
         target_files = {fid: jobs for fid, jobs in files.items() if jobs[0]["source"] in wanted}
-        write_json(
-            base + "checkpoints/sources.json",
-            {
-                fid: {
-                    "source": jobs[0]["source"],
-                    "chunks": [
-                        {
-                            "index": j["index"],
-                            "core": j["span"][:2],
-                            "decoded": j["span"][2:],
-                        }
-                        for j in jobs
-                    ],
-                }
-                for fid, jobs in files.items()
-            },
-        )
+        write_sources(base, files)
+
         def finished(job):
             return all(complete(db, job[s]) for s in ("diar", "asr", "embedding", "cue"))
 
@@ -610,7 +634,7 @@ def run(mode, source=None, full=False, chosen=None):
             f"{len(shown)} file(s) selected, {len(jobs)} chunks, {len(pending)} pending "
             f"({remaining / 3600:.2f} h of {total / 3600:.2f} h audio)"
         )
-        if pending and not pipeline(db, pending, bench, timings, total, remaining):
+        if pending and not pipeline(db, pending, bench, timings, remaining):
             if ST:
                 ST.set(state="stopped")
             return

@@ -119,13 +119,33 @@ def database(path):
     return db
 
 
+_STAGE_HASHES = {}  # file -> (size, mtime_ns, file index, sha256), for this process only
+
+
+def stage_digest(path, fresh=False):
+    """sha256 of a stage artifact, re-read only when the file's size, mtime or identity changed.
+
+    A run checks each finished chunk's artifacts several times; this hashes each one once per
+    process. Every new process (each run, resume or export) still hashes every artifact afresh.
+    """
+    target = local(path)
+    info = target.stat()
+    key = (info.st_size, info.st_mtime_ns, info.st_ino)
+    cached = _STAGE_HASHES.get(str(target))
+    if not fresh and cached and cached[0] == key:
+        return cached[1]
+    value = digest(target)
+    _STAGE_HASHES[str(target)] = (key, value)
+    return value
+
+
 def complete(db, path):
     row = db.execute("SELECT hash FROM stages WHERE path=?", (str(path),)).fetchone()
-    return bool(row and local(path).is_file() and digest(path) == row[0])
+    return bool(row and local(path).is_file() and stage_digest(path) == row[0])
 
 
 def commit_stage(db, path, dependents=(), frozen_prefix=None):
-    checksum = digest(path)
+    checksum = stage_digest(path, fresh=True)
     with db:
         old = db.execute(
             "SELECT hash FROM stages WHERE path=?", (str(path),)

@@ -105,9 +105,6 @@ def match(db, nodes, cfg):
     final = finalized(db)
     previous = dict(db.execute("SELECT node,speaker FROM assignment WHERE final=0"))
     threshold = cfg["match_threshold"]
-    review = cfg["review_threshold"]
-    margin = cfg["match_margin"]
-    weak_bonus = cfg.get("weak_match_bonus", 0.05)
     min_clips = cfg.get("min_clips", 2)
 
     cents = {k: centroid(v["clips"]) for k, v in nodes.items()}
@@ -127,13 +124,35 @@ def match(db, nodes, cfg):
                 link.merge(members[0], other)
     link.cluster(threshold)
 
-    clusters = [i for i in np.flatnonzero(link.active).tolist()]
+    clusters = np.flatnonzero(link.active).tolist()
     cluster_of = {}
     for c in clusters:
         for m in link.members[c]:
             cluster_of[strong[m]] = c
 
-    # Weak nodes: attach only with a clear margin, otherwise their own identity.
+    weak_info = attach_weak(link, strong, weak, vectors, cents, clusters, cluster_of, cfg)
+    groups = defaultdict(list)
+    for k, c in cluster_of.items():
+        groups[("c", c)].append(k)
+    for k in weak:
+        if k not in cluster_of:
+            groups[("w", k)].append(k)
+
+    mapping = assign_ids(db, groups, final, previous)
+    for k in nodes:
+        mapping.setdefault(k, None)
+    report = review_report(link, strong, clusters, cluster_of, mapping, weak_info, cfg)
+    return mapping, report
+
+
+def attach_weak(link, strong, weak, vectors, cents, clusters, cluster_of, cfg):
+    """Weak nodes join a cluster only with a clear margin, otherwise keep their own identity.
+
+    Updates cluster_of and link.chunks in place; returns {node: (best, second)} similarities.
+    """
+    threshold = cfg["match_threshold"]
+    margin = cfg["match_margin"]
+    weak_bonus = cfg.get("weak_match_bonus", 0.05)
     weak_info = {}
     if weak and clusters:
         sizes = link.size[clusters].astype("float32")
@@ -156,20 +175,17 @@ def match(db, nodes, cfg):
             if ok:
                 cluster_of[k] = c
                 link.chunks[c].add(chunk_of(k))
-    groups = defaultdict(list)
-    for k, c in cluster_of.items():
-        groups[("c", c)].append(k)
-    for k in weak:
-        if k not in cluster_of:
-            groups[("w", k)].append(k)
+    return weak_info
 
-    # Assign IDs: finalized > reused provisional > new.
+
+def assign_ids(db, groups, final, previous):
+    """Assign speaker IDs per group: finalized > reused provisional > new."""
     mapping = dict(final)
     taken = set(final.values())
     order = sorted(groups.items(), key=lambda item: (-len(item[1]), min(item[1])))
     with db:
         db.execute("DELETE FROM assignment WHERE final=0")
-        for key, members in order:
+        for _, members in order:
             sid = None
             fin = {final[k] for k in members if k in final}
             if fin:
@@ -187,10 +203,13 @@ def match(db, nodes, cfg):
                 if k not in final:
                     db.execute("INSERT INTO assignment(node,speaker,final) VALUES(?,?,0)", (k, sid))
                 mapping[k] = sid
-    for k in nodes:
-        mapping.setdefault(k, None)
+    return mapping
 
-    # Review report.
+
+def review_report(link, strong, clusters, cluster_of, mapping, weak_info, cfg):
+    """Possible duplicate speakers and observations that sit close to another speaker."""
+    review = cfg["review_threshold"]
+    margin = cfg["match_margin"]
     report = {"duplicates": defaultdict(dict), "uncertain": []}
     ids = {c: mapping[strong[link.members[c][0]]] for c in clusters}
     if len(clusters) > 1:
@@ -237,4 +256,4 @@ def match(db, nodes, cfg):
                     "second_similarity": round(second, 4),
                 }
             )
-    return mapping, report
+    return report

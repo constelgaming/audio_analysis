@@ -3,7 +3,6 @@
 import sys
 import tempfile
 import unittest
-from contextlib import closing
 from pathlib import Path
 
 import numpy as np

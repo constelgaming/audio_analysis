@@ -5,8 +5,6 @@ __pycache__/
 *.py[cod]
 
 # Your audio (placeholder READMEs are kept)
-Audios/*
-!Audios/README.txt
 input_audio/*
 !input_audio/README.txt
 

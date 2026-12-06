@@ -57,5 +57,17 @@ class WorkerRetryTests(unittest.TestCase):
             self.run_chunk(FlakyGpu(failures=2))
 
 
+class ClipCandidateTests(unittest.TestCase):
+    def test_long_turn_is_cut_into_clips(self):
+        from inference import clip_candidates
+
+        self.assertEqual(clip_candidates([(0, 20)]), [((0, 8),), ((8, 16),), ((16, 20),)])
+
+    def test_short_turns_are_joined(self):
+        from inference import clip_candidates
+
+        self.assertEqual(clip_candidates([(0, 1), (2, 3), (4, 5.5), (6, 6.5)]), [((0, 1), (2, 3), (4, 5.5))])
+
+
 if __name__ == "__main__":
     unittest.main()

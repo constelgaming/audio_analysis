@@ -10,7 +10,7 @@ Nothing is uploaded. After setup it runs without network access. Everything (env
 
 ## How it works
 
-1. **Pass 1, per chunk.** Each recording is cut into 15-minute chunks, with 12 s of overlap on each side. FFmpeg decodes a chunk to 16 kHz mono. YAMNet scores audio events on the CPU while one persistent GPU worker runs pyannote diarization, then Whisper transcription, then ECAPA voice embeddings. Every finished stage is hashed and recorded in SQLite, so a run can be stopped and resumed at any time.
+1. **Pass 1, per chunk.** Each recording is cut into 15-minute chunks, with 12 s of overlap on each side. FFmpeg decodes a chunk to 16 kHz mono. A persistent CPU worker scores audio events with YAMNet while one persistent GPU worker runs pyannote diarization, then Whisper transcription, then ECAPA voice embeddings. Every finished stage is hashed and recorded in SQLite, so a run can be stopped and resumed at any time. Each run, resume or export re-checks every stored hash once when it starts.
 2. **Pass 2, across all files.** The voices from every chunk are clustered into global speaker IDs. A sample bank is built for each speaker, and uncertain matches go into a review list. Then the combined transcripts with cues are exported. Pass 2 only reuses the stored model outputs, so you can re-run it in seconds with different thresholds.
 3. **Naming.** You listen to the samples in the GUI, then type character names and merge duplicate IDs. Names and aliases are applied whenever transcripts are read.
 
@@ -40,13 +40,13 @@ Remove-Item Env:\HF_TOKEN
 
 Setup creates `.venv/`. It installs CUDA PyTorch/TorchAudio 2.8.0 and the pinned packages, then downloads portable FFmpeg 7.1.1 into `tools/bin/` and the four models into `models/`. Each download is checked against its hash. It then verifies the environment and runs the tests. Setup is the only step that uses the network. Instead of the environment variable, it also reads a token from `temp/hf-token.txt`; delete that file yourself afterwards. `.\setup.ps1 -CommunityOnly` fetches only the gated model into an existing environment.
 
-3. Put recordings into `Audios/` or `input_audio/`. Double-click **`Launch-GUI.bat`**.
+3. Put recordings into `input_audio/`. Double-click **`Launch-GUI.bat`**.
 
 ## Usage
 
 ### Getting audio in
 
-Use the GUI's **Sources** tab (Add files, Add folder, or type a path), drop files into `Audios/` or `input_audio/`, or list them under `input_files` in `config.yaml`. Files from outside the project folder are copied into `input_audio/` after you confirm. Supported formats: m4a, m4b, mp4, mov, mkv, webm, wav, mp3, flac, ogg, opus, aac, wma (`audio_extensions`). Set the spoken `language` in `config.yaml` (`en`, `ja`, `de`, … or `auto`).
+Use the GUI's **Sources** tab (Add files, Add folder, or type a path), drop files into `input_audio/`, or list them under `input_files` in `config.yaml`. Files from outside the project folder are copied into `input_audio/` after you confirm. Supported formats: m4a, m4b, mp4, mov, mkv, webm, wav, mp3, flac, ogg, opus, aac, wma (`audio_extensions`). Set the spoken `language` in `config.yaml` (`en`, `ja`, `de`, … or `auto`).
 
 ### Control room (GUI)
 
@@ -57,6 +57,8 @@ Use the GUI's **Sources** tab (Add files, Add folder, or type a path), drop file
 - **Controls:** Process all (asks first), Resume, Stop after chunk (safe), Force stop, Re-export, Preview matching, Finalize IDs, Benchmark, Run tests.
 - **Tasks:** live tree of Run → Pass 1 → file → chunk → stage (decode, cues, diarization, Whisper, ECAPA) with times, realtime factor and errors; then Pass 2.
 - **Log**, **Speakers** (name voices, set aliases, play samples), **Review** (possible duplicates, uncertain observations), **Transcripts** (search, with names and optional cues), **Settings** (edit and validate `config.yaml`).
+
+The window refreshes every second while a job runs and every 3 seconds when idle. CPU/RAM/GPU readings update every 3 seconds from one long-running `nvidia-smi`, which closes with the window, and pause while the window is minimized. **Refresh** on the Sources tab re-reads file lengths.
 
 ### Command line
 
@@ -105,7 +107,13 @@ Measured on an RTX 4050 laptop GPU with a 40-minute file:
 | Overhead per chunk | 7.8 s | 2.6 s |
 | Time per hour of audio | ~4.4 min | ~3.0 min |
 
-The speed-ups come from three changes. One GPU worker keeps all models loaded. A CPU thread decodes the next chunk and runs YAMNet in parallel. pyannote runs with TF32 and a window step of 0.15 instead of 0.1, which changed results by less than 2% DER; 0.2 merged voices, so larger values are refused. CUDA out-of-memory errors halve the batch size automatically. The persistent worker holds about 3 GB of RAM.
+The speed-ups come from three changes. One GPU worker keeps all models loaded. A CPU thread decodes the next chunk and runs YAMNet in parallel. pyannote runs with TF32 and a window step of 0.15 instead of 0.1, which changed results by less than 2% DER; 0.2 merged voices, so larger values are refused. CUDA out-of-memory errors halve the batch size automatically. The persistent GPU worker holds about 3 GB of RAM.
+
+Resource use outside the models:
+
+- The YAMNet cue worker stays open for the whole run (0.16 s instead of 0.31 s of start-up per chunk) and uses about 25 MB of RAM. It runs numpy with one BLAS thread, which avoids about 480 MB of per-thread buffers; YAMNet uses its own `cue_threads`.
+- Stage hashes are computed once per process and reused while a file's size, modification time and identity stay the same. Starting a resume over 100 finished chunks checks them in 0.5 s instead of 2.9 s. A file changed on disk is always re-hashed.
+- Export rewrites a speaker sample only when its bytes differ, so unchanged banks cause no disk writes.
 
 ### Tests
 
@@ -134,16 +142,18 @@ Invoke-LocalPython src/verify.py      # writes logs/environment.json
 | `config.yaml` | Inputs, language, chunking, batch sizes, thresholds |
 | `requirements.txt`, `constraints-win-py312.txt` | Dependencies and tested pinned versions |
 | `src/main.py` | Pipeline driver: inputs, chunking, pass 1/pass 2, benchmark, locking |
-| `src/inference.py` | Persistent GPU worker: pyannote, Whisper, ECAPA |
+| `src/inference.py` | Persistent workers: GPU (pyannote, Whisper, ECAPA) and CPU (YAMNet cues) |
 | `src/audio.py` | FFmpeg decoding and duration probing |
 | `src/identity.py` | Clustering of voices into global speaker IDs |
 | `src/export.py` | Alignment, cue merging, speaker bank, review list, combined output |
 | `src/labels.py` | Resolve names and aliases when reading transcripts |
 | `src/gui.py` | Tkinter control room |
+| `src/gui_common.py` | GUI theme, formatting helpers, metrics sampler |
+| `src/gui_sources.py`, `src/gui_speakers.py`, `src/gui_transcripts.py` | GUI tabs: Sources; Speakers + Review; Transcripts + Settings |
 | `src/status.py` | Live status file and stop request |
 | `src/assets.py` | Hash-checked downloads of models and FFmpeg |
 | `src/verify.py`, `src/component_bench.py` | Environment check, per-component benchmark |
-| `src/common.py` | Paths, atomic writes, hashing, SQLite helpers |
+| `src/common.py` | Paths, atomic writes, cached stage hashing, SQLite helpers |
 | `tests/` | Unit tests on synthetic data |
 
 Outputs created at run time:
@@ -163,7 +173,7 @@ Back up `database/`, `checkpoints/` and `speaker_bank/` together.
 
 ## What is git-ignored
 
-`.gitignore` keeps these out of the repository: `.venv/`, the contents of `Audios/` and `input_audio/`, downloaded `models/` and `tools/bin/`, `cache/` and `temp/` (including any `hf-token.txt`), and all run state and results (`checkpoints/`, `database/`, `outputs/`, `speaker_bank/`, `logs/`, `mappings/*.json`). Each ignored folder that has to exist contains a `README.txt` saying what goes there.
+`.gitignore` keeps these out of the repository: `.venv/`, the contents of `input_audio/`, downloaded `models/` and `tools/bin/`, `cache/` and `temp/` (including any `hf-token.txt`), and all run state and results (`checkpoints/`, `database/`, `outputs/`, `speaker_bank/`, `logs/`, `mappings/*.json`). Each ignored folder that has to exist contains a `README.txt` saying what goes there.
 
 ## Model and tool references
 

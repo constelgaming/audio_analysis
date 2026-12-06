@@ -1,7 +1,7 @@
 # Inputs (original audio is only ever read). Every supported file directly inside
 # input_dirs is used, plus single files listed in input_files (paths inside this folder).
 # The GUI's Sources tab edits input_files for you.
-input_dirs: [Audios, input_audio]
+input_dirs: [input_audio]
 input_files: []
 audio_extensions: [.m4a, .m4b, .mp4, .mov, .mkv, .webm, .wav, .mp3, .flac, .ogg, .opus, .aac, .wma]
 

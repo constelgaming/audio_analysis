@@ -231,6 +231,49 @@ def preview(db, nodes, cfg, base):
     )
 
 
+def write_samples(folder, clips):
+    """Write each clip as sample_NNN.wav (rewritten only when its content changed); drop stale samples."""
+    refs = []
+    for i, c in enumerate(clips):
+        path = f"{folder}/sample_{i + 1:03d}.wav"
+        with zipfile.ZipFile(local(c["archive"])) as archive:
+            content = archive.read(c["member"])
+        sha = hashlib.sha256(content).hexdigest()
+        target = local(path)
+        if not target.exists() or target.stat().st_size != len(content) or target.read_bytes() != content:
+            with atomic(path) as tmp:
+                tmp.write_bytes(content)
+        refs.append(
+            {
+                "file": f"sample_{i + 1:03d}.wav",
+                "file_id": c["file_id"],
+                "source": c["source"],
+                "start": round(c["start"], 3),
+                "end": round(c["end"], 3),
+                "quality": round(c.get("quality", 0.0), 4),
+                "concatenated": bool(c.get("concatenated")),
+                "sha256": sha,
+            }
+        )
+    for stale in local(folder).glob("sample_*.wav"):
+        if stale.name not in {r["file"] for r in refs}:
+            local(stale).unlink()
+    return refs
+
+
+def prune_banks(base, banks):
+    """Remove bank folders of provisional IDs that no longer have observations."""
+    root = local(base + "speaker_bank")
+    if root.is_dir():
+        live = {name(s) for s in banks}
+        for folder in root.iterdir():
+            if ID_PATTERN.fullmatch(folder.name) and folder.name not in live:
+                for f in folder.iterdir():
+                    if f.name.endswith((".wav", ".npy", ".json")):
+                        local(f).unlink()
+                folder.rmdir()
+
+
 def render_bank(db, nodes, mapping, report, cfg, base):
     banks = defaultdict(list)
     for k, sid in mapping.items():
@@ -246,30 +289,7 @@ def render_bank(db, nodes, mapping, report, cfg, base):
         folder = base + "speaker_bank/" + label
         all_clips = [c for k in keys for c in nodes[k]["clips"]]
         clips = diversified(all_clips, cfg["bank_size"])
-        refs = []
-        for i, c in enumerate(clips):
-            path = f"{folder}/sample_{i + 1:03d}.wav"
-            with zipfile.ZipFile(local(c["archive"])) as archive:
-                content = archive.read(c["member"])
-            sha = hashlib.sha256(content).hexdigest()
-            if not local(path).exists() or hashlib.sha256(local(path).read_bytes()).hexdigest() != sha:
-                with atomic(path) as tmp:
-                    tmp.write_bytes(content)
-            refs.append(
-                {
-                    "file": f"sample_{i + 1:03d}.wav",
-                    "file_id": c["file_id"],
-                    "source": c["source"],
-                    "start": round(c["start"], 3),
-                    "end": round(c["end"], 3),
-                    "quality": round(c.get("quality", 0.0), 4),
-                    "concatenated": bool(c.get("concatenated")),
-                    "sha256": sha,
-                }
-            )
-        for stale in local(folder).glob("sample_*.wav"):
-            if stale.name not in {r["file"] for r in refs}:
-                local(stale).unlink()
+        refs = write_samples(folder, clips)
         save_array(folder + "/embeddings.npy", np.array([c["v"] for c in clips], dtype=np.float32).reshape(-1, 192))
         save_array(
             folder + "/centroid.npy",
@@ -297,16 +317,7 @@ def render_bank(db, nodes, mapping, report, cfg, base):
                 "uncertain_observations": uncertain.get(sid, []),
             },
         )
-    # Remove bank folders of provisional IDs that no longer have observations.
-    root = local(base + "speaker_bank")
-    if root.is_dir():
-        live = {name(s) for s in banks}
-        for folder in root.iterdir():
-            if ID_PATTERN.fullmatch(folder.name) and folder.name not in live:
-                for f in folder.iterdir():
-                    if f.name.endswith((".wav", ".npy", ".json")):
-                        local(f).unlink()
-                folder.rmdir()
+    prune_banks(base, banks)
     with db:
         db.execute("DELETE FROM speaker_stats")
         db.executemany("INSERT INTO speaker_stats VALUES(?,?,?)", stats)

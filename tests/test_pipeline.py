@@ -61,6 +61,26 @@ class WorkspaceTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_same_size_change_detected(self):
+        """The per-process hash cache must still notice a finished artifact changing on disk."""
+        with tempfile.TemporaryDirectory(dir=local("temp")) as d:
+            db = database(Path(d) / "db")
+            path = Path(d) / "stage"
+            try:
+                path.write_bytes(b"aaaa")
+                commit_stage(db, path)
+                self.assertTrue(complete(db, path))
+                path.write_bytes(b"bbbb")  # in place, same size
+                os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10_000))
+                self.assertFalse(complete(db, path))
+                path.write_bytes(b"aaaa")
+                commit_stage(db, path)
+                with atomic(path) as tmp:  # replaced, same size
+                    tmp.write_bytes(b"cccc")
+                self.assertFalse(complete(db, path))
+            finally:
+                db.close()
+
     def test_spans(self):
         self.assertEqual(
             list(spans(902, 15, 12)), [(0, 900, 0, 902), (900, 902, 888, 902)]
