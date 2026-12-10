@@ -2,7 +2,7 @@
 
 An offline Windows tool for long recordings that mix dialogue with music and sound effects: game playthroughs, films and series, audiobooks and radio dramas, podcasts, lectures. For every recording it produces:
 
-- a **transcript**, one dialogue line per row with start/end time (Faster-Whisper large-v3-turbo),
+- a **transcript**, one dialogue line per row with start/end time and per-word timestamps (Faster-Whisper large-v3-turbo),
 - anonymous **global speaker IDs** that stay the same across all recordings (pyannote Community-1 + ECAPA-TDNN + clustering), with a bank of voice samples per speaker so you can listen and name them,
 - timestamped **audio cues** such as music, laughter, footsteps and explosions (YAMNet, 521 classes).
 
@@ -160,7 +160,7 @@ Outputs created at run time:
 
 | Location | Contents |
 | --- | --- |
-| `outputs/combined/<file-id>.json` | Dialogue with speaker IDs and overlapping audio cues |
+| `outputs/combined/<file-id>.json` | Dialogue with speaker IDs, per-word timestamps and overlapping audio cues. Each line: `{start, end, speaker_id, text, words: [{start, end, word, probability}]}`, times in seconds of the source file |
 | `outputs/transcripts/`, `outputs/diarization/` | Raw Whisper segments and speaker turns per chunk |
 | `outputs/audio_cues/` | All YAMNet scores per chunk, plus merged events per file |
 | `outputs/review/speaker_review.json` | Possible duplicates and uncertain observations |

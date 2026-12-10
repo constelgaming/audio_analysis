@@ -53,15 +53,20 @@ def align(lines, turns, left, right, offset, cfg=None):
     for item in lines:
         if not keep_line(item, cfg):
             continue
-        pieces = item.get("pieces") or [[item["start"], item["end"], item["text"]]]
-        for a, b, text in pieces:
+        # A piece is [start, end, text, words]; transcripts made before word timing have no words.
+        pieces = item.get("pieces") or [[item["start"], item["end"], item["text"], item.get("words", [])]]
+        for a, b, text, *rest in pieces:
             if not text.strip():
                 continue
             start, end = a + offset, b + offset
             if not left <= (start + end) / 2 < right:
                 continue
+            words = [
+                {"start": x + offset, "end": y + offset, "word": w, "probability": p}
+                for x, y, w, p in (rest[0] if rest else [])
+            ]
             result.append(
-                {"start": start, "end": end, "speaker": best_turn(a, b, turns), "text": text.strip()}
+                {"start": start, "end": end, "speaker": best_turn(a, b, turns), "text": text.strip(), "words": words}
             )
     return result
 
@@ -401,7 +406,13 @@ def render(db, files, cfg, base="", preview_only=False, progress=None):
                 line["speaker_id"] = name(sid) if sid else None
             join_chunk(dialogue, current, left)
         dialogue = [
-            {"start": round(r["start"], 3), "end": round(r["end"], 3), "speaker_id": r["speaker_id"], "text": r["text"]}
+            {
+                "start": round(r["start"], 3),
+                "end": round(r["end"], 3),
+                "speaker_id": r["speaker_id"],
+                "text": r["text"],
+                "words": [dict(w, start=round(w["start"], 3), end=round(w["end"], 3)) for w in r["words"]],
+            }
             for r in dialogue
         ]
         cues = cue_frames(jobs, labels, cfg["cue_threshold"], cfg.get("cue_merge_gap", 0.0))

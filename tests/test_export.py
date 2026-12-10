@@ -79,7 +79,8 @@ class ExportTests(unittest.TestCase):
                     j["diar"], {"turns": [[0, 8, "A"]], "exclusive": [[0, 8, "A"]]}
                 )
                 write_json(
-                    j["asr"], [{"start": 1, "end": 4, "text": "Hello", "pieces": []}]
+                    j["asr"], [{"start": 1, "end": 4, "text": "Hello", "pieces": [],
+                                "words": [[1.0004, 1.8, "Hello", 0.95]]}]
                 )
                 scores = np.zeros((8, 521), dtype="float32")
                 scores[:, 1] = 0.9
@@ -96,6 +97,8 @@ class ExportTests(unittest.TestCase):
                 render(db, files, cfg, base)
                 out = read_json(base + f"outputs/combined/{fid}.json")
                 self.assertEqual(out["dialogue"][0]["speaker_id"], "speaker-0001")
+                self.assertEqual(out["dialogue"][0]["words"],
+                                 [{"start": 1.0, "end": 1.8, "word": "Hello", "probability": 0.95}])
                 self.assertEqual(len(out["audio_cues"]), 1)
                 names = base + "mappings/speaker_names.json"
                 if number == 1:

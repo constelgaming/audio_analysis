@@ -131,10 +131,30 @@ class InferenceDataTests(unittest.TestCase):
         self.assertEqual(
             rows,
             [
-                {"start": 901, "end": 906, "speaker": "B", "text": "two"},
-                {"start": 908, "end": 914, "speaker": "A", "text": "crosses seam"},
+                {"start": 901, "end": 906, "speaker": "B", "text": "two", "words": []},
+                {"start": 908, "end": 914, "speaker": "A", "text": "crosses seam", "words": []},
             ],
         )
+
+    def test_word_timestamps(self):
+        from export import align
+
+        lines = [
+            # whole line with its own words
+            dict(start=20, end=23, text="hello there", pieces=[],
+                 words=[[20, 21, "hello", 0.9], [21.5, 23, "there", 0.8]]),
+            # split line: each piece keeps only its own words
+            dict(start=30, end=36, text="yes no", pieces=[[30, 33, "yes", [[30.5, 31, "yes", 0.7]]],
+                                                        [33, 36, "no", [[34, 34.4, "no", 0.6]]]]),
+        ]
+        rows = align(lines, [(20, 33, "A"), (33, 36, "B")], 900, 1800, 888)
+        self.assertEqual(rows[0]["words"], [
+            {"start": 908, "end": 909, "word": "hello", "probability": 0.9},
+            {"start": 909.5, "end": 911, "word": "there", "probability": 0.8},
+        ])
+        self.assertEqual([r["speaker"] for r in rows[1:]], ["A", "B"])
+        self.assertEqual(rows[1]["words"], [{"start": 918.5, "end": 919, "word": "yes", "probability": 0.7}])
+        self.assertEqual(rows[2]["words"], [{"start": 922, "end": 922.4, "word": "no", "probability": 0.6}])
 
     def test_hallucination_filter(self):
         from export import align

@@ -524,6 +524,7 @@ def check_settings(cfg, base):
         "samples_per_local": cfg["samples_per_local"],
         "diarization_step": cfg.get("diarization_step", 0.1),
         "language": cfg.get("language", "en"),
+        "word_timestamps": True,  # transcripts carry per-word times; older projects lack them
     }
     settings = base + "checkpoints/inference-settings.json"
     if local(settings).exists() and read_json(settings) != signature:

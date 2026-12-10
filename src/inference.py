@@ -161,13 +161,24 @@ def whisper(job):
     wave = samples(job["wav"])
     exclusive = read_json(job["diar"])["exclusive"]
 
+    def words(segment, shift=0.0, limit=None):
+        """[start, end, word, probability] on the chunk clock."""
+        out = []
+        for w in segment.words or []:
+            a, b = shift + w.start, shift + w.end
+            if limit is not None:
+                b = min(b, limit)
+            if w.word.strip() and a <= b:
+                out.append([a, b, w.word.strip(), round(float(w.probability), 3)])
+        return out
+
     def infer(batch):
         segments, _ = batched.transcribe(
             wave,
             language=language,
             batch_size=batch,
             vad_filter=True,
-            word_timestamps=False,
+            word_timestamps=True,
             without_timestamps=False,
         )
         lines = []
@@ -197,11 +208,11 @@ def whisper(job):
                         wave[round(a * RATE) : round(b * RATE)],
                         language=language,
                         vad_filter=True,
-                        word_timestamps=False,
+                        word_timestamps=True,
                         condition_on_previous_text=False,
                     )
                     part = [
-                        [a + t.start, min(b, a + t.end), t.text.strip()]
+                        [a + t.start, min(b, a + t.end), t.text.strip(), words(t, a, b)]
                         for t in sub
                         if t.text.strip() and a + t.start < min(b, a + t.end)
                     ]
@@ -215,6 +226,7 @@ def whisper(job):
                     "start": line.start,
                     "end": line.end,
                     "text": text,
+                    "words": words(line),
                     "pieces": pieces,
                     "avg_logprob": line.avg_logprob,
                     "no_speech_prob": line.no_speech_prob,
